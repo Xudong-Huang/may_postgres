@@ -40,7 +40,13 @@ pub enum RequestMessages {
 /// Shared ownership, not a transmuted borrow: requests can sit in the queues
 /// after the originating Client is dropped, so a borrow here would dangle
 /// into freed Client memory the moment drop stopped being an instant kill.
-pub(crate) type ResponseSender = Arc<Mutex<spsc::Sender<BackendMessages>>>;
+///
+/// A message is `Err` only when the connection died with the request still
+/// owed a response: see `fail_pending_responses` and `fail_queued_requests`.
+pub(crate) type ResponseSender = Arc<Mutex<spsc::Sender<ResponseResult>>>;
+
+/// What travels on a response channel.
+pub(crate) type ResponseResult = Result<BackendMessages, Error>;
 
 pub struct Request {
     tag: usize,
@@ -90,7 +96,8 @@ impl Notifications {
 
     /// The connection closed: no more notifications; wake a consumer.
     fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+        // SeqCst: pairs with the load in `Connection::send` (see the exit path).
+        self.closed.store(true, Ordering::SeqCst);
         self.ready.post();
     }
 
@@ -103,7 +110,7 @@ impl Notifications {
     }
 
     pub(crate) fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.closed.load(Ordering::SeqCst)
     }
 }
 
@@ -124,7 +131,26 @@ pub(crate) struct Connection {
     /// socket. Reaching in from outside (cancelling, or shutting the fd down
     /// from `drop`) corrupts the coroutine mid-flight.
     shutdown: Arc<AtomicBool>,
+    /// Serialises draining `req_queue` once the connection has closed: the
+    /// exiting loop and a sender that raced it may both drain.
+    drain_lock: Arc<Mutex<()>>,
     id: usize,
+}
+
+/// Fail every request still queued, unsent. Only once the connection has
+/// closed, under `drain_lock`.
+fn fail_queued_requests(req_queue: &Queue<Request>) {
+    while let Some(req) = req_queue.pop() {
+        req.sender.lock().send(Err(Error::closed())).ok();
+    }
+}
+
+/// Fail every request the server still owed a response. Runs once, on the
+/// exiting loop's own stack.
+fn fail_pending_responses(rsp_queue: &mut VecDeque<Response>) {
+    for rsp in rsp_queue.drain(..) {
+        rsp.tx.lock().send(Err(Error::closed())).ok();
+    }
 }
 
 impl Drop for Connection {
@@ -214,9 +240,9 @@ fn decode_messages(
                 };
 
                 messages.tag = response.tag;
-                // Uncontended by construction: this loop is the only writer
+                // Uncontended while the loop runs: it is then the only writer
                 // of any response channel (see ResponseSender).
-                response.tx.lock().send(messages).ok();
+                response.tx.lock().send(Ok(messages)).ok();
 
                 if request_complete {
                     rsp_queue.pop_front();
@@ -333,14 +359,14 @@ fn terminate_connection(stream: &mut TcpStream) {
 #[inline]
 fn connection_loop(
     stream: &mut TcpStream,
-    req_queue: Arc<Queue<Request>>,
+    req_queue: &Queue<Request>,
+    rsp_queue: &mut VecDeque<Response>,
     mut params: HashMap<String, String>,
     notifications: Arc<Notifications>,
     shutdown: &AtomicBool,
 ) -> Result<(), Error> {
     let mut read_buf = BytesMut::with_capacity(IO_BUF_SIZE);
     let mut write_buf = BytesMut::with_capacity(IO_BUF_SIZE);
-    let mut rsp_queue = VecDeque::with_capacity(512);
     let mut pending_copy_in: Option<CopyInReceiver> = None;
 
     let mut io_events = 1; // allow read
@@ -353,13 +379,8 @@ fn connection_loop(
         }
         let inner_stream = stream.inner_mut();
 
-        process_req(
-            &req_queue,
-            &mut rsp_queue,
-            &mut write_buf,
-            &mut pending_copy_in,
-        )
-        .map_err(Error::io)?;
+        process_req(req_queue, rsp_queue, &mut write_buf, &mut pending_copy_in)
+            .map_err(Error::io)?;
         // An in-flight copy may have had more data queued since the last pass.
         let copying = pending_copy_in.is_some();
         drain_copy_in(&mut pending_copy_in, &mut write_buf);
@@ -368,20 +389,15 @@ fn connection_loop(
             // their wake-up has been spent: send them now, or they wait for unrelated socket
             // activity (forever, when the copy never started and the server has nothing more
             // to say).
-            process_req(
-                &req_queue,
-                &mut rsp_queue,
-                &mut write_buf,
-                &mut pending_copy_in,
-            )
-            .map_err(Error::io)?;
+            process_req(req_queue, rsp_queue, &mut write_buf, &mut pending_copy_in)
+                .map_err(Error::io)?;
         }
         nonblock_write(inner_stream, &mut write_buf).map_err(Error::io)?;
 
         let mut read_blocked = true;
         if io_events & 1 != 0 {
             read_blocked = nonblock_read(inner_stream, &mut read_buf).map_err(Error::io)?;
-            decode_messages(&mut read_buf, &mut rsp_queue, &mut params, &notifications)?;
+            decode_messages(&mut read_buf, rsp_queue, &mut params, &notifications)?;
         }
 
         io_events = if read_blocked { stream.wait_io() } else { 1 }
@@ -400,23 +416,41 @@ impl Connection {
         let notifications_dup = notifications.clone();
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_dup = shutdown.clone();
+        let drain_lock = Arc::new(Mutex::new(()));
+        let drain_lock_dup = drain_lock.clone();
         let io_handle = go!(move || {
             let waiters = notifications_dup.clone();
+            let mut rsp_queue = VecDeque::with_capacity(512);
             if let Err(e) = connection_loop(
                 &mut stream,
-                req_queue_dup,
+                &req_queue_dup,
+                &mut rsp_queue,
                 parameters,
                 notifications_dup,
                 &shutdown_dup,
             ) {
                 log::error!("connection error = {:?}", e);
             }
+            // The loop will never write another request or decode another
+            // response. Every caller still waiting would block in
+            // `Responses::next` forever: the client handle keeps its own
+            // sender, so the channel never reports a disconnect. Fail them.
+            //
+            // Mark closed FIRST, then drain the queue under the lock. `send`
+            // pushes and then checks `is_closed`; both sides are SeqCst, so a
+            // request pushed after this drain is seen, and failed, by its own
+            // sender.
+            waiters.close();
+            fail_pending_responses(&mut rsp_queue);
+            {
+                let _g = drain_lock_dup.lock();
+                fail_queued_requests(&req_queue_dup);
+            }
             // On BOTH exit paths: send the protocol Terminate and close the
             // socket, on this coroutine-s own stack. This is what releases the
             // server backend the moment the client goes away, instead of at
             // process exit.
             terminate_connection(&mut stream);
-            waiters.close();
         });
 
         Connection {
@@ -425,15 +459,27 @@ impl Connection {
             notifications,
             waker,
             shutdown,
+            drain_lock,
             id,
         }
     }
 
     /// send a request to the connection
+    ///
+    /// On a closed connection the request fails with [`Error::closed`] at
+    /// once, rather than waiting on a queue that nothing drains any more.
     #[inline]
     pub fn send(&self, req: Request) {
         self.req_queue.push(req);
         self.waker.wakeup();
+        // Either the loop was still running after the push (it sends the
+        // request, or fails it when it exits) or it had already closed, and
+        // the request is ours to fail. Both may drain; the lock keeps the
+        // queue single-consumer.
+        if self.is_closed() {
+            let _g = self.drain_lock.lock();
+            fail_queued_requests(&self.req_queue);
+        }
     }
 
     #[inline]
