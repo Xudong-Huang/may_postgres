@@ -1,7 +1,7 @@
 use crate::cancel_query;
 use crate::codec::BackendMessages;
 use crate::config::Host;
-use crate::connection::{Connection, Request, RequestMessages, ResponseSender};
+use crate::connection::{Connection, Request, RequestMessages, ResponseResult, ResponseSender};
 use crate::copy_out::CopyOutStream;
 use crate::query::RowStream;
 use crate::simple_query::SimpleQueryStream;
@@ -25,7 +25,7 @@ use std::time::Duration;
 pub struct Responses {
     tag: usize,
     cur: BackendMessages,
-    rx: Rc<spsc::Receiver<BackendMessages>>,
+    rx: Rc<spsc::Receiver<ResponseResult>>,
 }
 
 impl Responses {
@@ -36,12 +36,14 @@ impl Responses {
                 Some((_, Message::ErrorResponse(body))) => return Err(Error::db(body)),
                 Some((_, message)) => return Ok(message),
                 None => match self.rx.recv() {
-                    Ok(messages) => {
+                    Ok(Ok(messages)) => {
                         if messages.tag != self.tag {
                             continue;
                         }
                         self.cur = messages
                     }
+                    // The connection died while this request was queued or in flight.
+                    Ok(Err(e)) => return Err(e),
                     Err(_) => return Err(Error::closed()),
                 },
             }
@@ -63,7 +65,7 @@ pub struct InnerClient {
 
 struct CoChannel {
     tag: Cell<usize>,
-    rx: Rc<spsc::Receiver<BackendMessages>>,
+    rx: Rc<spsc::Receiver<ResponseResult>>,
     tx: ResponseSender,
 }
 
@@ -83,7 +85,7 @@ impl CoChannel {
         tag
     }
 
-    fn receiver(&self) -> Rc<spsc::Receiver<BackendMessages>> {
+    fn receiver(&self) -> Rc<spsc::Receiver<ResponseResult>> {
         self.rx.clone()
     }
 }
