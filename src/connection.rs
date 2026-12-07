@@ -5,8 +5,8 @@ use may::go;
 use may::io::{WaitIo, WaitIoWaker};
 use may::net::TcpStream;
 use may::queue::mpsc::Queue;
+use may::sync::mpsc;
 use may::sync::spsc;
-use may::sync::Semphore;
 use postgres_protocol::message::backend::Message;
 use postgres_protocol::message::frontend;
 use spin::Mutex;
@@ -65,41 +65,74 @@ pub struct Response {
 }
 
 /// Asynchronous notifications delivered by the server: a queue the connection
-/// coroutine fills and the client drains, and a count of pushes a consumer can
-/// park on instead of polling the queue.
+/// coroutine fills and the client drains, plus a signal a consumer can park on
+/// instead of polling the queue.
+///
+/// The signal is a channel holding at most one unit, not a `Semphore`:
+/// `Semphore::wait_timeout` leaves the timed-out waiter's blocker in the
+/// semaphore's queue until a later `post`, so a consumer waiting in short
+/// slices between rare notifications grows that queue without bound (about
+/// 3 KB/s at 50 ms slices). A channel keeps one waiter slot and clears it on
+/// timeout.
 pub(crate) struct Notifications {
     queue: Queue<Notification>,
-    ready: Semphore,
+    /// Set while a unit is in the channel; at most one is ever queued, so a
+    /// consumer that only drains `queue` costs nothing per notification.
+    signalled: AtomicBool,
+    ready_tx: std::sync::Mutex<mpsc::Sender<()>>,
+    ready_rx: may::sync::Mutex<mpsc::Receiver<()>>,
     /// Set when the connection coroutine exits.
     closed: AtomicBool,
 }
 
 impl Notifications {
     fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
         Notifications {
             queue: Queue::new(),
-            ready: Semphore::new(0),
+            signalled: AtomicBool::new(false),
+            ready_tx: std::sync::Mutex::new(tx),
+            ready_rx: may::sync::Mutex::new(rx),
             closed: AtomicBool::new(false),
         }
     }
 
     fn push(&self, notification: Notification) {
         self.queue.push(notification);
-        self.ready.post();
+        self.wake();
     }
 
     /// The connection closed: no more notifications; wake a consumer.
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        self.ready.post();
+        self.wake();
+    }
+
+    /// Wake a consumer parked in `wait`, if there is no wake-up pending already.
+    pub(crate) fn wake(&self) {
+        if !self.signalled.swap(true, Ordering::AcqRel) {
+            let tx = self.ready_tx.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = tx.send(());
+        }
+    }
+
+    /// Park until woken or `timeout` passes; `false` on timeout. One consumer
+    /// waits at a time; the others queue on the receiver's lock.
+    pub(crate) fn wait(&self, timeout: std::time::Duration) -> bool {
+        let rx = self.ready_rx.lock().unwrap_or_else(|p| p.into_inner());
+        match rx.recv_timeout(timeout) {
+            Ok(()) => {
+                // Cleared after taking the unit: a push from here on wakes
+                // again, and the caller re-checks the queue after this returns.
+                self.signalled.store(false, Ordering::Release);
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     pub(crate) fn queue(&self) -> &Queue<Notification> {
         &self.queue
-    }
-
-    pub(crate) fn ready(&self) -> &Semphore {
-        &self.ready
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -465,5 +498,36 @@ impl Connection {
     pub fn is_closed(&self) -> bool {
         // The coroutine closes its notification queue when the loop exits.
         self.notifications.is_closed()
+    }
+}
+
+#[cfg(test)]
+mod notification_signal_tests {
+    use super::Notifications;
+    use std::time::Duration;
+
+    #[test]
+    fn timed_out_waits_still_wake() {
+        let n = Notifications::new();
+        for _ in 0..1000 {
+            assert!(!n.wait(Duration::from_millis(1)));
+        }
+        n.wake();
+        assert!(n.wait(Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn wake_ups_coalesce_into_one_unit() {
+        let n = Notifications::new();
+        for _ in 0..1000 {
+            n.wake();
+        }
+        assert!(n.wait(Duration::from_millis(100)));
+        assert!(
+            !n.wait(Duration::from_millis(5)),
+            "only one unit is ever queued"
+        );
+        n.wake();
+        assert!(n.wait(Duration::from_millis(100)), "wakes again once taken");
     }
 }
